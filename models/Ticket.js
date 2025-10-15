@@ -4,13 +4,18 @@ const QRCode = require('qrcode');
 const ticketSchema = new mongoose.Schema({
     ticketNumber: {
         type: String,
-        required: true,
-        unique: true
+        required: true
     },
     event: {
         type: mongoose.Schema.Types.ObjectId,
-        ref: 'Event',
-        required: [true, 'Event is required']
+        required: [true, 'Event is required'],
+        refPath: 'eventModel'
+    },
+    eventModel: {
+        type: String,
+        required: [true, 'Event model is required'],
+        enum: ['Event', 'Movie', 'StagePlays', 'LiveOrchestra'],
+        default: 'Event'
     },
     user: {
         type: mongoose.Schema.Types.ObjectId,
@@ -80,189 +85,100 @@ const ticketSchema = new mongoose.Schema({
 });
 
 // Indexes
-ticketSchema.index({ ticketNumber: 1 });
-ticketSchema.index({ event: 1, user: 1 });
-ticketSchema.index({ user: 1, status: 1 });
-ticketSchema.index({ 'validation.isUsed': 1 });
+ticketSchema.index({ ticketNumber: 1 }, { unique: true });
+ticketSchema.index({ event: 1, eventModel: 1, user: 1 });
+ticketSchema.index({ eventModel: 1 });
+ticketSchema.index({ user: 1 });
+ticketSchema.index({ status: 1 });
 
-// Virtual for ticket display name
-ticketSchema.virtual('displayName').get(function() {
-    return `${this.ticketDetails.eventName} - ${this.ticketNumber}`;
-});
-
-// Virtual for checking if ticket is valid for use
-ticketSchema.virtual('isValid').get(function() {
-    return this.status === 'active' && !this.validation.isUsed;
-});
-
-// Virtual for checking if ticket can be refunded
-ticketSchema.virtual('canBeRefunded').get(function() {
-    if (!this.refund.isRefundable || this.status !== 'active') return false;
-    if (this.refund.refundDeadline && new Date() > this.refund.refundDeadline) return false;
-    return true;
-});
-
-// Method to generate unique ticket number
-ticketSchema.statics.generateTicketNumber = function() {
-    const timestamp = Date.now().toString(36);
-    const random = Math.random().toString(36).substr(2, 5);
-    return `TK-${timestamp}-${random}`.toUpperCase();
-};
-
-// Method to generate QR code data
-ticketSchema.methods.generateQRData = function() {
-    const qrData = {
-        ticketId: this._id.toString(),
-        ticketNumber: this.ticketNumber,
-        eventId: this.event.toString(),
-        userId: this.user.toString(),
-        purchaseDate: this.purchaseDate,
-        price: this.price,
-        status: this.status
-    };
-    return JSON.stringify(qrData);
-};
-
-// Method to generate QR code image
-ticketSchema.methods.generateQRCode = async function() {
-    try {
-        const qrData = this.generateQRData();
-        const qrImage = await QRCode.toDataURL(qrData, {
-            width: 200,
-            margin: 2,
-            color: {
-                dark: '#000000',
-                light: '#FFFFFF'
-            }
-        });
-        
-        this.qrCode = {
-            data: qrData,
-            image: qrImage
-        };
-        
-        return qrImage;
-    } catch (error) {
-        throw new Error('Failed to generate QR code: ' + error.message);
+// Pre-save middleware to generate QR code
+ticketSchema.pre('save', async function(next) {
+    if (this.isNew) {
+        try {
+            // Generate QR code data
+            const qrData = {
+                ticketNumber: this.ticketNumber,
+                eventId: this.event,
+                eventModel: this.eventModel,
+                userId: this.user,
+                purchaseDate: this.purchaseDate
+            };
+            
+            // Generate QR code image
+            const qrCodeImage = await QRCode.toDataURL(JSON.stringify(qrData), {
+                width: 200,
+                margin: 2,
+                color: {
+                    dark: '#000000',
+                    light: '#FFFFFF'
+                }
+            });
+            
+            this.qrCode = {
+                data: JSON.stringify(qrData),
+                image: qrCodeImage
+            };
+            
+            next();
+        } catch (error) {
+            next(error);
+        }
+    } else {
+        next();
     }
-};
+});
 
 // Method to validate ticket
 ticketSchema.methods.validateTicket = function(validatedBy, location) {
-    if (this.status !== 'active') {
-        throw new Error('Ticket is not active');
-    }
-    
-    if (this.validation.isUsed) {
-        throw new Error('Ticket has already been used');
-    }
-    
     this.validation.isUsed = true;
     this.validation.usedAt = new Date();
     this.validation.usedBy = validatedBy;
     this.validation.validationLocation = location;
     this.status = 'used';
-    
     return this.save();
 };
 
 // Method to cancel ticket
 ticketSchema.methods.cancelTicket = function(reason) {
-    if (this.status !== 'active') {
-        throw new Error('Only active tickets can be cancelled');
-    }
-    
     this.status = 'cancelled';
     this.refund.refundReason = reason;
     this.refund.refundDate = new Date();
-    
     return this.save();
 };
 
 // Method to refund ticket
 ticketSchema.methods.refundTicket = function(amount, reason) {
-    if (!this.canBeRefunded) {
-        throw new Error('Ticket cannot be refunded');
-    }
-    
     this.status = 'refunded';
     this.refund.refundAmount = amount;
     this.refund.refundReason = reason;
     this.refund.refundDate = new Date();
-    
     return this.save();
 };
 
-// Pre-save middleware to generate ticket number and QR code
-ticketSchema.pre('save', async function(next) {
-    try {
-        // Generate ticket number if not provided
-        if (!this.ticketNumber) {
-            this.ticketNumber = this.constructor.generateTicketNumber();
+const populateEventDetails = async (tickets) => {
+    const tasks = tickets.map(async (ticket) => {
+        const modelName = ticket.eventModel || 'Event';
+        if (!modelName || !ticket.event) {
+            return ticket;
         }
-        
-        // Generate QR code if not exists
-        if (!this.qrCode || !this.qrCode.data) {
-            await this.generateQRCode();
-        }
-        
-        // Set refund deadline (24 hours before event)
-        if (this.ticketDetails.eventDate && !this.refund.refundDeadline) {
-            const eventDate = new Date(this.ticketDetails.eventDate);
-            this.refund.refundDeadline = new Date(eventDate.getTime() - 24 * 60 * 60 * 1000);
-        }
-        
-        next();
-    } catch (error) {
-        next(error);
-    }
-});
 
-// Pre-save middleware to populate ticket details
-ticketSchema.pre('save', async function(next) {
-    if (this.isNew && this.event) {
         try {
-            const Event = mongoose.model('Event');
-            const event = await Event.findById(this.event).populate('organizer');
-            
-            if (event) {
-                this.ticketDetails = {
-                    category: event.category,
-                    eventName: event.name,
-                    eventDate: event.date,
-                    venue: event.location.name,
-                    organizer: event.organizer.name
-                };
-            }
+            await ticket.populate({
+                path: 'event',
+                model: modelName,
+                select: 'name date location organizer',
+                populate: { path: 'organizer', select: 'name email' },
+                options: { lean: false }
+            });
         } catch (error) {
-            // Continue without populating if event not found
+            console.warn(`Ticket populate failed for ${ticket.ticketNumber}:`, error.message);
         }
-    }
-    next();
-});
 
-// Static method to get user's tickets
-ticketSchema.statics.getUserTickets = function(userId, status = null) {
-    const query = { user: userId };
-    if (status) {
-        query.status = status;
-    }
-    
-    return this.find(query)
-        .populate('event', 'name date location category image')
-        .sort({ purchaseDate: -1 });
-};
+        return ticket;
+    });
 
-// Static method to get event tickets
-ticketSchema.statics.getEventTickets = function(eventId, status = null) {
-    const query = { event: eventId };
-    if (status) {
-        query.status = status;
-    }
-    
-    return this.find(query)
-        .populate('user', 'name email')
-        .sort({ purchaseDate: -1 });
+    await Promise.all(tasks);
+    return tickets;
 };
 
 // Static method to get ticket statistics
@@ -271,6 +187,7 @@ ticketSchema.statics.getTicketStats = async function() {
     const activeTickets = await this.countDocuments({ status: 'active' });
     const usedTickets = await this.countDocuments({ status: 'used' });
     const cancelledTickets = await this.countDocuments({ status: 'cancelled' });
+    const refundedTickets = await this.countDocuments({ status: 'refunded' });
     
     const totalRevenue = await this.aggregate([
         { $match: { status: { $in: ['active', 'used'] } } },
@@ -282,8 +199,41 @@ ticketSchema.statics.getTicketStats = async function() {
         activeTickets,
         usedTickets,
         cancelledTickets,
+        refundedTickets,
         totalRevenue: totalRevenue[0]?.total || 0
     };
+};
+
+// Static method to get tickets by event
+ticketSchema.statics.getTicketsByEvent = async function(eventId, eventModel) {
+    const query = { event: eventId };
+    if (eventModel) {
+        query.eventModel = eventModel;
+    }
+
+    const tickets = await this.find(query)
+        .populate('user', 'name email')
+        .sort({ purchaseDate: -1 });
+
+    return populateEventDetails(tickets);
+};
+
+// Static method to get tickets by user
+ticketSchema.statics.getTicketsByUser = async function(userId) {
+    const tickets = await this.find({ user: userId })
+        .sort({ purchaseDate: -1 });
+
+    await populateEventDetails(tickets);
+    return tickets;
+};
+
+// Static method to get tickets for multiple events (used in organizer dashboard)
+ticketSchema.statics.getTicketsForEvents = async function(eventIds) {
+    const tickets = await this.find({ event: { $in: eventIds } })
+        .populate('user', 'name email')
+        .sort({ purchaseDate: -1 });
+
+    return populateEventDetails(tickets);
 };
 
 module.exports = mongoose.model('Ticket', ticketSchema);

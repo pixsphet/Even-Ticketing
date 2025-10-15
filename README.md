@@ -73,6 +73,11 @@ NODE_ENV=development
 MAX_FILE_SIZE=5242880
 UPLOAD_PATH=public/images/events
 
+# Cloudinary Configuration
+CLOUDINARY_CLOUD_NAME=your-cloud-name
+CLOUDINARY_API_KEY=your-cloudinary-api-key
+CLOUDINARY_API_SECRET=your-cloudinary-api-secret
+
 # Application Configuration
 APP_NAME=Event Ticketing System
 APP_URL=http://localhost:3000
